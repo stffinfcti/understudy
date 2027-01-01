@@ -138,6 +138,103 @@ def test_reply_inherits_recent_tool_category_else_chat():
     assert [p.category for p in decisions_from_session(session_dict(), conv2)] == ["chat", "chat"]
 
 
+def test_hermes_session_source_uses_storage_interface(monkeypatch):
+    import contextlib
+    import sys
+    import types
+    from pathlib import Path
+
+    session_row = {"id": "s1", "source": "cli", "started_at": 1.0}
+
+    class Record:
+        def as_session_row(self):
+            return session_row
+
+    class Entry:
+        session = Record()
+        last_active = 2.0
+
+    class Sessions:
+        def search_sessions(self, *, window):
+            assert (window.limit, window.offset) == (200, 0)
+            return [Entry()]
+
+        def get(self, session_id):
+            assert session_id == "s1"
+            return Record()
+
+    class Message:
+        def as_openai_message(self):
+            return {"role": "user", "content": "hello"}
+
+    class Messages:
+        def read_conversation(self, session_id):
+            assert session_id == "s1"
+            return [Message()]
+
+    class Store:
+        sessions = Sessions()
+        messages = Messages()
+        closed = False
+
+    store = Store()
+
+    class SessionWindow:
+        def __init__(self, limit, offset=0):
+            self.limit = limit
+            self.offset = offset
+
+    persistence = types.ModuleType("persistence")
+    conversation = types.ModuleType("persistence.conversation")
+    sessions_module = types.ModuleType("persistence.conversation.sessions")
+    sessions_module.SessionWindow = SessionWindow
+    persistence.conversation = conversation
+    conversation.sessions = sessions_module
+    for name, module in (
+        ("persistence", persistence),
+        ("persistence.conversation", conversation),
+        ("persistence.conversation.sessions", sessions_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    assembly = types.ModuleType("persistence_assembly")
+
+    class Scope:
+        profile_dir = Path("/profile")
+
+    @contextlib.contextmanager
+    def open_reader(target):
+        assert target == Path("/profile")
+        try:
+            yield store
+        finally:
+            store.closed = True
+
+    assembly.profile_scope = lambda: Scope()
+    assembly.open_persistence_reader = open_reader
+    monkeypatch.setitem(sys.modules, "persistence_assembly", assembly)
+
+    legacy = types.ModuleType("hermes_state")
+
+    class LegacyDB:
+        def __init__(self, **kwargs):
+            pass
+
+    legacy.SessionDB = LegacyDB
+    monkeypatch.setitem(sys.modules, "hermes_state", legacy)
+
+    source = corpus.HermesSessionSource()
+    assert list(source.iter_sessions(since=0)) == [
+        {**session_row, "last_active": 2.0}
+    ]
+    assert source.get_session("s1") == session_row
+    assert source.get_conversation("s1") == [
+        {"role": "user", "content": "hello"}
+    ]
+    source.close()
+    assert store.closed is True
+
+
 def _src(sessions, convs):
     class _S:
         def iter_sessions(self, since):

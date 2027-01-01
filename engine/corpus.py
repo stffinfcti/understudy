@@ -4,7 +4,7 @@ A *decision point* is a moment where the user's agent committed to an action:
 an assistant message that either made tool calls or replied to the user. The
 engine works against an injected session source (``iter_sessions`` /
 ``get_session`` / ``get_conversation``), so it is unit-testable without Hermes;
-:class:`HermesSessionSource` adapts ``SessionDB(read_only=True)``.
+:class:`HermesSessionSource` adapts the read-only storage interface.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class CorpusResult:
 
 
 class SessionSource(Protocol):
-    """What the engine needs from session storage (SessionDB-shaped)."""
+    """What the engine needs from session storage."""
 
     def iter_sessions(self, since: float) -> Iterable[dict]:
         """Session dicts (newest activity first) that may start after ``since`` (unix ts).
@@ -317,18 +317,28 @@ def collect_corpus(
 
 
 class HermesSessionSource:
-    """``SessionSource`` over a read-only ``SessionDB`` on the active profile."""
+    """``SessionSource`` over a read-only storage handle on the active profile."""
 
     def __init__(self, db: Any = None, db_path: Any = None):
+        self._reader = None
         if db is None:
-            from hermes_state import SessionDB
-            db = SessionDB(db_path=db_path, read_only=True)
+            from persistence_assembly import open_persistence_reader, profile_scope
+            target = db_path or profile_scope().profile_dir
+            self._reader = open_persistence_reader(target)
+            db = self._reader.__enter__()
         self._db = db
 
     def iter_sessions(self, since: float) -> Iterable[dict]:
+        from persistence.conversation.sessions import SessionWindow
+
         page, offset = 200, 0
         while True:
-            rows = self._db.search_sessions(limit=page, offset=offset)
+            entries = self._db.sessions.search_sessions(
+                window=SessionWindow(limit=page, offset=offset))
+            rows = [
+                {**entry.session.as_session_row(), "last_active": entry.last_active}
+                for entry in entries
+            ]
             if not rows:
                 return
             for row in rows:
@@ -342,10 +352,18 @@ class HermesSessionSource:
             offset += page
 
     def get_session(self, session_id: str) -> Optional[dict]:
-        return self._db.get_session(session_id)
+        record = self._db.sessions.get(session_id)
+        return record.as_session_row() if record is not None else None
 
     def get_conversation(self, session_id: str) -> list[dict]:
-        return self._db.get_messages_as_conversation(session_id)
+        return [
+            message.as_openai_message()
+            for message in self._db.messages.read_conversation(session_id)
+        ]
 
     def close(self) -> None:
-        self._db.close()
+        if self._reader is not None:
+            reader, self._reader = self._reader, None
+            reader.__exit__(None, None, None)
+        else:
+            self._db.close()
