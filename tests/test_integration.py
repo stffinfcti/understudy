@@ -1,4 +1,4 @@
-"""Full audition against a real SessionDB populated through its public write API."""
+"""Full audition against a real storage interface populated through its public write API."""
 
 import time
 
@@ -7,13 +7,26 @@ import pytest
 from conftest import FakeLLM, FakeResult
 
 pytestmark = pytest.mark.skipif(
-    __import__("importlib.util", fromlist=["util"]).find_spec("hermes_state") is None,
-    reason="hermes_state not importable on this interpreter")
+    __import__("importlib.util", fromlist=["util"]).find_spec("persistence_assembly") is None,
+    reason="persistence_assembly not importable on this interpreter")
 
 
-def _make_db(tmp_path):
-    from hermes_state import SessionDB
-    return SessionDB(db_path=tmp_path / "state.db")
+def _open_store(tmp_path):
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=tmp_path))
+
+
+def _create_session(db, session_id, source, **kwargs):
+    from persistence.conversation.sessions import NewSession
+    db.sessions.create(NewSession(session_id=session_id, source=source, **kwargs))
+
+
+def _append_message(db, session_id, role, content=None, **kwargs):
+    from persistence.conversation.messages import NewMessage
+    db.messages.append(
+        session_id,
+        NewMessage.from_live({"role": role, "content": content, **kwargs}),
+    )
 
 
 def _tc(name, args, call_id):
@@ -23,41 +36,46 @@ def _tc(name, args, call_id):
 
 def test_full_audition(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
-    db = _make_db(tmp_path)
+    db = _open_store(tmp_path)
     now = time.time()
     try:
         # Session 1: coding session
-        db.create_session("sess_code", "cli", model="anthropic/claude-x",
-                          system_prompt="You are Hermes, a coding agent.")
-        db.append_message("sess_code", "user", "fix the bug in main.py")
-        db.append_message("sess_code", "assistant", None,
-                          tool_calls=[_tc("read_file", '{"path": "main.py"}', "c1")])
-        db.append_message("sess_code", "tool", "print('bug')", tool_name="read_file",
-                          tool_call_id="c1")
-        db.append_message("sess_code", "assistant", None,
-                          tool_calls=[_tc("write_file", '{"path": "main.py", "content": "print(1)"}', "c2")])
-        db.append_message("sess_code", "tool", "ok", tool_name="write_file",
-                          tool_call_id="c2")
-        db.append_message("sess_code", "assistant", "Fixed it.")
+        _create_session(db, "sess_code", "cli", model="anthropic/claude-x",
+                        system_prompt="You are Hermes, a coding agent.")
+        _append_message(db, "sess_code", "user", "fix the bug in main.py")
+        _append_message(db, "sess_code", "assistant", None,
+                        tool_calls=[_tc("read_file", '{"path": "main.py"}', "c1")])
+        _append_message(db, "sess_code", "tool", "print('bug')", tool_name="read_file",
+                        tool_call_id="c1")
+        _append_message(db, "sess_code", "assistant", None,
+                        tool_calls=[_tc("write_file", '{"path": "main.py", "content": "print(1)"}', "c2")])
+        _append_message(db, "sess_code", "tool", "ok", tool_name="write_file",
+                        tool_call_id="c2")
+        _append_message(db, "sess_code", "assistant", "Fixed it.")
         # Session 2: chat
-        db.create_session("sess_chat", "cli", model="anthropic/claude-x")
-        db.append_message("sess_chat", "user", "what is rust?")
-        db.append_message("sess_chat", "assistant", "A systems language.")
-        db.append_message("sess_chat", "user", "and go?")
-        db.append_message("sess_chat", "assistant", "Also one.")
+        _create_session(db, "sess_chat", "cli", model="anthropic/claude-x")
+        _append_message(db, "sess_chat", "user", "what is rust?")
+        _append_message(db, "sess_chat", "assistant", "A systems language.")
+        _append_message(db, "sess_chat", "user", "and go?")
+        _append_message(db, "sess_chat", "assistant", "Also one.")
         # Session 3: research + a subagent session that must be ignored
-        db.create_session("sess_research", "telegram", model="anthropic/claude-x")
-        db.append_message("sess_research", "user", "find news on x")
-        db.append_message("sess_research", "assistant", None,
-                          tool_calls=[_tc("web_search", '{"q": "x news"}', "c3")])
-        db.append_message("sess_research", "tool", "results", tool_name="web_search",
-                          tool_call_id="c3")
-        db.append_message("sess_research", "assistant", "Here's what I found.")
-        db.create_session("sess_sub", "subagent", model="anthropic/claude-x")
-        db.append_message("sess_sub", "user", "child task")
-        db.append_message("sess_sub", "assistant", "child answer")
-        db.update_token_counts("sess_code", estimated_cost_usd=4.0, absolute=True)
-        db.update_token_counts("sess_chat", actual_cost_usd=2.0, absolute=True)
+        _create_session(db, "sess_research", "telegram", model="anthropic/claude-x")
+        _append_message(db, "sess_research", "user", "find news on x")
+        _append_message(db, "sess_research", "assistant", None,
+                        tool_calls=[_tc("web_search", '{"q": "x news"}', "c3")])
+        _append_message(db, "sess_research", "tool", "results", tool_name="web_search",
+                        tool_call_id="c3")
+        _append_message(db, "sess_research", "assistant", "Here's what I found.")
+        _create_session(db, "sess_sub", "subagent", model="anthropic/claude-x")
+        _append_message(db, "sess_sub", "user", "child task")
+        _append_message(db, "sess_sub", "assistant", "child answer")
+
+        from persistence.conversation.usage import UsageDelta
+        db.usage.queue_usage(
+            "sess_code", UsageDelta(estimated_cost_usd=4.0, source="cli"))
+        db.usage.queue_usage(
+            "sess_chat", UsageDelta(actual_cost_usd=2.0, source="cli"))
+        db.usage.flush_usage()
     finally:
         db.close()
 
@@ -69,7 +87,7 @@ def test_full_audition(tmp_path, monkeypatch):
     llm.replay_fn = lambda kw, i: FakeResult(
         parsed={"action": "reply", "reply": "a plausible step"}, cost_usd=0.005)
     store = RunStore(tmp_path / "runs")
-    source = HermesSessionSource(db=_make_db(tmp_path))
+    source = HermesSessionSource(db_path=tmp_path / "state.db")
     try:
         record = audition.run(
             llm, source,
